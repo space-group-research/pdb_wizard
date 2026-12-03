@@ -158,6 +158,12 @@ COLOR_MODES = [("element", "Element"), ("charge", "Charge"), ("residue", "Residu
                ("chain", "Chain"), ("index", "Index")]
 BACKGROUNDS = [("theme", "Window theme"), ("dark", "Dark"), ("light", "Light")]
 _DEFAULT_BOND_RADIUS = 0.11
+# While a structure this large is being turned, zoomed, dragged or played, it is drawn in
+# a quicker, slightly coarser way (see StructureView._paint_atoms_moving); the exact
+# picture follows once it has been still for GUI_SETTLE_MS.
+GUI_MOVING_ATOMS = 4000
+GUI_SETTLE_MS = 200
+_FOG_STEPS = 12  # depth shades used while moving
 CONTROLS_HELP = """\
 Mouse (in the 3D view)
   Left drag            rotate
@@ -309,6 +315,10 @@ class StructureView(_QWidget):
         self._periodic = np.zeros(0, dtype=bool)
         self._d_min = np.zeros((0, 3))
         self._cache: dict = {}
+        self._sprites: dict = {}  # sphere images for drawing while moving
+        self._settle = QtCore.QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self.update)
 
     # ---- data ---------------------------------------------------------------------------
 
@@ -326,6 +336,9 @@ class StructureView(_QWidget):
         self.refresh_bonds(redetect)
         if reset_view:
             self.reset_view()
+            self._settle.stop()
+        else:
+            self._moved()  # the next frame of a trajectory
         self.update()
 
     def refresh_bonds(self, redetect: bool = True) -> None:
@@ -388,15 +401,35 @@ class StructureView(_QWidget):
 
     def rotate(self, d_yaw: float, d_pitch: float) -> None:
         self._rot = _rotation(0, d_pitch) @ _rotation(1, d_yaw) @ self._rot
+        self._moved()
         self.update()
 
     def roll(self, angle: float) -> None:
         self._rot = _rotation(2, angle) @ self._rot
+        self._moved()
         self.update()
 
     def zoom(self, factor: float) -> None:
         self._zoom = float(np.clip(self._zoom * factor, 0.2, 500.0))
+        self._moved()
         self.update()
+
+    def _moved(self) -> None:
+        """The view is in motion: a large structure is drawn the quick way until it has
+        been still for a moment."""
+        if self.mol is not None and len(self.mol.atoms) > GUI_MOVING_ATOMS:
+            self._settle.start(GUI_SETTLE_MS)
+
+    def moving(self) -> bool:
+        """True while the quick drawing is in use."""
+        return self._settle.isActive()
+
+    def grab(self, *args):
+        """An image taken of the view (PNG, GIF frames) is always the exact picture."""
+        if self._settle.isActive():
+            self._settle.stop()
+            self.update()
+        return super().grab(*args)
 
     def view_state(self) -> tuple:
         return self._rot.copy(), self._zoom, QtCore.QPointF(self._pan), self._center.copy()
@@ -546,7 +579,9 @@ class StructureView(_QWidget):
             return
         pos = np.array([a.x for a in mol.atoms])
         screen, depth, persp = self._project(pos)
-        radii = np.array([self.atom_radius(a) for a in mol.atoms])
+        radii = self._cached(
+            f"radii:{self.style_name}:{self.atom_scale}:{self.bond_radius}",
+            lambda: np.array([self.atom_radius(a) for a in mol.atoms]))
         hidden = self._hidden()
         visible = np.ones(len(mol.atoms), dtype=bool)
         if hidden:
@@ -565,10 +600,12 @@ class StructureView(_QWidget):
         if chains:
             self._paint_ribbon(painter, chains, screen)
         else:
+            moving = self.moving()
             if self.show_bonds and self._bonds and self.style_name != "vdw":
-                self._paint_bonds(painter, pos, screen, depth, persp, zmin, span, colors,
-                                  visible)
-            self._paint_atoms(painter, mol, screen, depth, zmin, span, colors, visible)
+                (self._paint_bonds_moving if moving else self._paint_bonds)(
+                    painter, pos, screen, depth, persp, zmin, span, colors, visible)
+            (self._paint_atoms_moving if moving else self._paint_atoms)(
+                painter, mol, screen, depth, zmin, span, colors, visible)
         if self.show_polyhedra:
             self._paint_polyhedra(painter, mol)
         self._paint_marks(painter, mol, screen)
@@ -643,13 +680,13 @@ class StructureView(_QWidget):
         for i, j in mol.pbc.edges():
             painter.drawLine(QtCore.QPointF(*corners[i]), QtCore.QPointF(*corners[j]))
 
-    def _paint_bonds(self, painter, pos, screen, depth, persp, zmin, span, colors,
-                     visible) -> None:
+    def _half_bonds(self, pos, screen, visible) -> tuple:
+        """(atom index, screen start, screen end) of every half bond to draw, in bond
+        order: two per bond, each in its own atom's colour (rows 2k and 2k + 1)."""
         if not self._bonds:
-            return
+            return np.zeros(0, dtype=int), np.zeros((0, 2)), np.zeros((0, 2))
         bonds = self._cached("bond_index", lambda: np.array(self._bonds, dtype=int).reshape(-1, 2))
         bi, bj = bonds[:, 0], bonds[:, 1]
-        # two half bonds per bond, each in its own atom's colour: rows 2k and 2k + 1
         atom = bonds.reshape(-1)
         start = screen[atom]
         stop = np.repeat((screen[bi] + screen[bj]) / 2, 2, axis=0)
@@ -660,7 +697,11 @@ class StructureView(_QWidget):
             stop[2 * rows] = self._project(pos[bi[periodic]] + half)[0]
             stop[2 * rows + 1] = self._project(pos[bj[periodic]] - half)[0]
         keep = np.repeat(visible[bi] & visible[bj], 2)
-        atom, start, stop = atom[keep], start[keep], stop[keep]
+        return atom[keep], start[keep], stop[keep]
+
+    def _paint_bonds(self, painter, pos, screen, depth, persp, zmin, span, colors,
+                     visible) -> None:
+        atom, start, stop = self._half_bonds(pos, screen, visible)
         if not len(atom):
             return
         z = depth[atom]
@@ -681,6 +722,116 @@ class StructureView(_QWidget):
                                              solid, round_cap)
             painter.setPen(pen)
             painter.drawLine(line(x1[k], y1[k], x2[k], y2[k]))
+
+    # ---- quick drawing, used while a large structure is moving ----------------------------
+    #
+    # The exact loops above cost one gradient and several Qt calls per atom and a wide
+    # antialiased line per half bond: 0.1 to 0.2 s for 12,000 atoms, too slow to turn the
+    # structure by hand. While it moves, depth is reduced to _FOG_STEPS shades, so that
+    # (a) every sphere is a small image drawn once per colour, shade and size and then
+    # copied, and (b) bonds of one colour and shade go to Qt in a single call, as plain
+    # lines. The exact picture replaces this one as soon as the structure is still.
+
+    def _depth_steps(self, depth: np.ndarray, zmin: float, span: float) -> np.ndarray:
+        t = np.clip((depth - zmin) / span, 0.0, 1.0)
+        return np.minimum((np.nan_to_num(t) * _FOG_STEPS).astype(int), _FOG_STEPS - 1)
+
+    def _sphere_look(self) -> tuple:
+        """Everything besides colour, shade and size that a sphere image depends on."""
+        return (self.depth_cue, self.ambient, self.diffuse, self.specular, self.shininess,
+                self._background().rgb(), self.devicePixelRatioF())
+
+    def _sphere_image(self, key: tuple) -> "QtGui.QPixmap":
+        """A shaded sphere for key = (colour, depth shade, diameter in pixels, look), drawn
+        as _paint_atoms draws one and kept for reuse."""
+        rgb, step, diameter, look = key
+        ratio = look[-1]
+        if len(self._sprites) > 6000:
+            self._sprites.clear()
+        r = diameter / 2.0
+        size = int(np.ceil(2 * r)) + 2
+        image = QtGui.QPixmap(int(np.ceil(size * ratio)), int(np.ceil(size * ratio)))
+        image.setDevicePixelRatio(ratio)
+        image.fill(QtCore.Qt.transparent)
+        base = self._fogged_rgb(np.array([rgb], dtype=float),
+                                np.array([(step + 0.5) / _FOG_STEPS]))[0]
+        lit = np.clip(base * (self.ambient + self.diffuse), 0, 255).astype(np.int64)
+        spec = self.specular * 1.3
+        spec = float(np.clip(spec, 0.0, 1.0)) if np.isfinite(spec) else 0.0
+        c = size / 2.0
+        g = QtGui.QRadialGradient(c, c, r, c - 0.35 * r, c - 0.4 * r)
+        g.setColorAt(0.0, QtGui.QColor(*(lit * (1 - spec) + 255 * spec).astype(np.int64).tolist()))
+        g.setColorAt(float(np.clip(0.9 / np.sqrt(self.shininess / 8.0), 0.08, 0.9)),
+                     QtGui.QColor(*lit.tolist()))
+        g.setColorAt(1.0, QtGui.QColor(
+            *np.clip(base * (self.ambient * 1.08), 0, 255).astype(np.int64).tolist()))
+        painter = QtGui.QPainter(image)
+        try:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setBrush(g)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 90), 0.8) if r > 4
+                           else QtCore.Qt.NoPen)
+            painter.drawEllipse(QtCore.QPointF(c, c), r, r)
+        finally:
+            painter.end()
+        self._sprites[key] = image
+        return image
+
+    def _paint_atoms_moving(self, painter, mol, screen, depth, zmin, span, colors,
+                            visible) -> None:
+        order = np.argsort(depth)  # far to near
+        order = order[visible[order]]
+        if not len(order):
+            return
+        dummy = self._cached("dummy", lambda: np.array(
+            [_is_mpmc_dummy_site(a) for a in mol.atoms], dtype=bool))
+        rgb = self._cached(f"rgb tuples:{self.color_mode}", lambda: [
+            (c.red(), c.green(), c.blue()) for c in self.atom_colors()])
+        steps = self._depth_steps(depth[order], zmin, span).tolist()
+        diameters = np.maximum(np.rint(2 * self._radii_px[order]), 2).astype(int)
+        left = (screen[order, 0] - diameters / 2.0 - 1).tolist()
+        top = (screen[order, 1] - diameters / 2.0 - 1).tolist()
+        diameters, index, is_dummy = diameters.tolist(), order.tolist(), dummy[order].tolist()
+        point, draw = QtCore.QPointF, painter.drawPixmap
+        look, images = self._sphere_look(), self._sprites
+        for k in range(len(index)):
+            if is_dummy[k]:
+                r = max(diameters[k] / 2.0, 1.5)
+                c = rgb[index[k]]
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(c[0], c[1], c[2], 150))
+                painter.drawEllipse(point(left[k] + diameters[k] / 2.0 + 1,
+                                          top[k] + diameters[k] / 2.0 + 1), r, r)
+                continue
+            key = (rgb[index[k]], steps[k], diameters[k], look)
+            draw(point(left[k], top[k]), images.get(key) or self._sphere_image(key))
+
+    def _paint_bonds_moving(self, painter, pos, screen, depth, persp, zmin, span, colors,
+                            visible) -> None:
+        atom, start, stop = self._half_bonds(pos, screen, visible)
+        if not len(atom):
+            return
+        palette, which = self._cached(f"palette:{self.color_mode}", lambda: np.unique(
+            self._atom_rgb(), axis=0, return_inverse=True))
+        which = np.asarray(which).reshape(-1)
+        group = self._depth_steps(depth[atom], zmin, span) * len(palette) + which[atom]
+        order = np.argsort(group, kind="stable")  # far shades first, one colour at a time
+        group, atom = group[order], atom[order]
+        line = QtCore.QLineF
+        lines = [line(a, b, c, d)
+                 for a, b, c, d in np.column_stack([start[order], stop[order]]).tolist()]
+        widths = np.maximum(1.5, 2 * self.bond_radius * self._zoom * persp[atom])
+        edges = [0] + (np.flatnonzero(np.diff(group)) + 1).tolist() + [len(group)]
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            step, colour = divmod(int(group[lo]), len(palette))
+            rgb = self._fogged_rgb(palette[colour:colour + 1],
+                                   np.array([(step + 0.5) / _FOG_STEPS]))[0].tolist()
+            painter.setPen(QtGui.QPen(QtGui.QColor(*rgb).darker(115),
+                                      float(widths[lo:hi].mean()), QtCore.Qt.SolidLine,
+                                      QtCore.Qt.FlatCap))
+            painter.drawLines(lines[lo:hi])
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
     def _paint_ribbon(self, painter, chains, screen) -> None:
         palette = [(50, 130, 255), (255, 100, 80), (80, 220, 100), (255, 200, 50),
@@ -864,6 +1015,7 @@ class StructureView(_QWidget):
                 self.rotate(dx * 0.01, dy * 0.01)
             else:
                 self._pan += QtCore.QPointF(dx, dy)
+                self._moved()
                 self.update()
             self._drag_pos = p
         elif self.on_hover is not None:
