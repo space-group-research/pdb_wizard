@@ -129,6 +129,12 @@ class GuiTask:
             callback, arg = self._on_error, e  # calls sys.exit() must not end the GUI
         else:
             callback, arg = self._on_done, result
+        # A finished task is kept by whoever started it (MainWindow.load_task). It must not
+        # keep what it produced as well: for a trajectory that is every frame, which would
+        # then outlive its tab.
+        self._future = concurrent.futures.Future()
+        self._future.set_result(None)
+        self.detach()
         try:
             callback(arg)
         except RuntimeError as e:
