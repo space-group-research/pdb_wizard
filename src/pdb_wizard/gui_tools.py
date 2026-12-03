@@ -1427,11 +1427,19 @@ def geometry_rows(mol: Optional[Molecule], tab: str, ascending: bool = False) ->
     raise ValueError(f"unknown geometry tab {tab!r}")
 
 
+# Above this many atoms a geometry table takes longer to fill than the structure takes to
+# draw, so it is filled once the structure has stopped changing (stepping through frames).
+GEOMETRY_DEFER_ATOMS = 3000
+GEOMETRY_DEFER_MS = 250
+
+
 class GuiGeometryPanel(_QWidgetT):
     """Bonds, angles, dihedrals, close contacts, molecules, lone atoms and coordinates.
 
     Selecting a row highlights its atoms in the view; editing a Coords cell moves the atom.
-    A table is filled only when its tab is shown.
+    A table is filled only when its tab is shown. For a large structure the fill waits a
+    moment (GEOMETRY_DEFER_MS) so stepping through a trajectory is not held up by it; the
+    table is greyed out until then, because its rows belong to the previous structure.
     """
 
     def __init__(self, on_highlight: Callable[[tuple], None],
@@ -1443,6 +1451,9 @@ class GuiGeometryPanel(_QWidgetT):
         self._ascending: Dict[str, bool] = {}
         self._indices: Dict[str, list] = {}
         self._filling = False
+        self._fill_later = QtCore.QTimer(self)
+        self._fill_later.setSingleShot(True)
+        self._fill_later.timeout.connect(self.refresh_visible)
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.tabs = QtWidgets.QTabWidget()
@@ -1473,7 +1484,16 @@ class GuiGeometryPanel(_QWidgetT):
     def set_molecule(self, mol: Optional[Molecule]) -> None:
         self.mol = mol
         self._stale = set(GEOMETRY_TABS)
+        self._fill_later.stop()
+        if (mol is not None and len(mol.atoms) > GEOMETRY_DEFER_ATOMS and self.isVisible()):
+            self.tables[self.current_tab()].setEnabled(False)
+            self._fill_later.start(GEOMETRY_DEFER_MS)
+            return
         self.refresh_visible()
+
+    def pending(self) -> bool:
+        """True while a large structure's table is waiting to be filled."""
+        return self._fill_later.isActive()
 
     def refresh_visible(self, force: bool = False) -> None:
         name = self.current_tab()
@@ -1484,8 +1504,10 @@ class GuiGeometryPanel(_QWidgetT):
         self.hint.setText("Double-click x, y or z to move an atom" if name == "Coords" else "")
         if not self.isVisible() or (name not in self._stale and not force):
             return
+        self._fill_later.stop()
         headers, rows = geometry_rows(self.mol, name, self._ascending.get(name, False))
         t = self.tables[name]
+        t.setEnabled(True)
         self._filling = True
         t.clear()
         t.setColumnCount(len(headers))

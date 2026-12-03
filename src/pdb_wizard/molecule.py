@@ -170,15 +170,44 @@ class Molecule:
             if progress_callback is not None:
                 progress_callback(1.0)
         else:
-            for i in range(n):
-                for j in range(i + 1, n):
-                    dist = float(np.linalg.norm(self.atoms[i].x - self.atoms[j].x))
-                    max_bond = (
-                        self.atoms[i].element.covalent_radius
-                        + self.atoms[j].element.covalent_radius
-                    ) * tolerance
-                    if dist < max_bond:
-                        self.bonds.append((i, j))
+            self.bonds = self._detect_bonds_without_cell(tolerance)
+
+    def _detect_bonds_without_cell(self, tolerance: float) -> list:
+        """Bonds of a structure that has no cell: atoms i and j are bonded when they are
+        closer than (covalent radius i + covalent radius j) * tolerance.
+
+        The atoms are sorted into cubes one cut-off wide, so each atom is compared only
+        with those in its own and the 26 surrounding cubes. Comparing every pair, as this
+        used to, takes minutes for 10^4 atoms (a film or a droplet saved as .xyz)."""
+        coords = np.array([a.x for a in self.atoms], dtype=float).reshape(-1, 3)
+        radii = np.array([a.element.covalent_radius for a in self.atoms], dtype=float)
+        usable = np.isfinite(coords).all(axis=1)  # an atom at nan or inf bonds to nothing
+        cutoff = 2.0 * float(radii.max()) * tolerance
+        if not (np.isfinite(cutoff) and cutoff > 0) or not usable.any():
+            return []
+        cubes = np.zeros(coords.shape, dtype=np.int64)
+        cubes[usable] = np.floor((coords[usable] - coords[usable].min(axis=0)) / cutoff)
+        grid: dict = {}
+        keys = [tuple(c) for c in cubes.tolist()]
+        for index in np.flatnonzero(usable).tolist():
+            grid.setdefault(keys[index], []).append(index)
+        around = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+        bonds = []
+        for i in np.flatnonzero(usable).tolist():
+            cx, cy, cz = keys[i]
+            near: list = []
+            for dx, dy, dz in around:
+                found = grid.get((cx + dx, cy + dy, cz + dz))
+                if found:
+                    near.extend(found)
+            others = np.array([j for j in near if j > i], dtype=int)
+            if not len(others):
+                continue
+            delta = coords[others] - coords[i]
+            dist = np.sqrt((delta * delta).sum(axis=1))
+            bonded = others[dist < (radii[i] + radii[others]) * tolerance]
+            bonds.extend((i, j) for j in sorted(bonded.tolist()))
+        return bonds
 
     def _detect_bonds_all_pairs(self, coords, bond_rs, progress_callback=None) -> None:
         """Fallback all-pairs algorithm for small cells where spatial hashing has too few cells."""
