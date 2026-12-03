@@ -247,3 +247,187 @@ def test_a_small_structure_after_a_large_one_cancels_the_wait(panel):
     panel.set_molecule(small)
     table = panel.tables[panel.current_tab()]
     assert not panel.pending() and table.isEnabled() and table.rowCount() == len(small.bonds)
+
+
+# ---- quick drawing while a large structure moves ---------------------------------------
+#
+# Even the fast exact loops take 0.1 to 0.2 s for 12,000 atoms: about 5 pictures a second
+# when turning the structure by hand. While it moves it is drawn a quicker way and the
+# exact picture follows once it is still.
+
+
+def pixels(image) -> np.ndarray:
+    image = image.convertToFormat(QtGui.QImage.Format_RGB888)
+    width, height, stride = image.width(), image.height(), image.bytesPerLine()
+    data = np.frombuffer(bytes(image.constBits()), dtype=np.uint8)
+    return data.reshape(height, stride)[:, :width * 3].reshape(height, width, 3).copy()
+
+
+def as_drawn_now(view) -> np.ndarray:
+    """The view painted in its current state (grab() would ask for the exact picture)."""
+    image = QtGui.QImage(view.size(), QtGui.QImage.Format_RGB888)
+    view.render(image)
+    return pixels(image)
+
+
+def shown(view_class, mol, qtbot, **options):
+    view = view_class()
+    qtbot.addWidget(view)
+    view.resize(520, 400)
+    for name, value in options.items():
+        assert hasattr(view, name), name
+        setattr(view, name, value)
+    view.show()
+    view.set_molecule(mol)
+    QtWidgets.QApplication.processEvents()
+    return view
+
+
+@pytest.fixture
+def large():
+    return big_molecule(gui.GUI_MOVING_ATOMS + 200)
+
+
+def test_a_small_structure_is_always_drawn_exactly(qtbot):
+    view = shown(gui.StructureView, big_molecule(200), qtbot)
+    for move in (lambda: view.rotate(0.2, 0.1), lambda: view.zoom(1.2), lambda: view.roll(0.3)):
+        move()
+        assert not view.moving()
+
+
+def test_turning_zooming_and_changing_frame_of_a_large_structure_use_the_quick_drawing(
+        large, qtbot):
+    view = shown(gui.StructureView, large, qtbot)
+    assert not view.moving()  # a structure just opened is drawn exactly
+    for move in (lambda: view.rotate(0.2, 0.1), lambda: view.zoom(1.2), lambda: view.roll(0.3),
+                 lambda: view.set_molecule(large, reset_view=False, redetect=False)):
+        move()
+        assert view.moving()
+        view._settle.stop()
+        assert not view.moving()
+    view.rotate(0.1, 0.1)
+    view.set_molecule(large)  # another structure: exact from the start
+    assert not view.moving()
+
+
+def test_the_exact_picture_follows_when_the_structure_is_still(large, qtbot, monkeypatch):
+    view = shown(gui.StructureView, large, qtbot)
+    drawn = []
+    exact, quick = view._paint_atoms, view._paint_atoms_moving
+    monkeypatch.setattr(view, "_paint_atoms", lambda *a: drawn.append("exact") or exact(*a))
+    monkeypatch.setattr(view, "_paint_atoms_moving",
+                        lambda *a: drawn.append("quick") or quick(*a))
+    view.rotate(0.3, 0.2)
+    view.repaint()
+    assert drawn == ["quick"]
+    qtbot.waitUntil(lambda: drawn[-1] == "exact", timeout=10000)
+    assert not view.moving()
+
+
+def test_an_image_taken_while_moving_is_the_exact_picture(large, qtbot):
+    """Export PNG and the frames of a rotation GIF go through grab()."""
+    view = shown(gui.StructureView, large, qtbot)
+    plain = shown(PlainView, large, qtbot)
+    for v in (view, plain):
+        v.rotate(0.4, 0.25)
+    assert view.moving()
+    taken = pixels(view.grab().toImage())
+    assert not view.moving()
+    plain._settle.stop()
+    assert (taken == pixels(plain.grab().toImage())).all()
+
+
+def test_the_quick_picture_is_close_to_the_exact_one(large, qtbot):
+    view = shown(gui.StructureView, large, qtbot)
+    view.rotate(0.4, 0.25)
+    assert view.moving()
+    quick = as_drawn_now(view).astype(int)
+    view._settle.stop()
+    exact = as_drawn_now(view).astype(int)
+    assert (quick != exact).any(), "the quick drawing was not used"
+    background = exact[2, 2]
+    drawn_exact = (np.abs(exact - background).sum(axis=2) > 30)
+    drawn_quick = (np.abs(quick - background).sum(axis=2) > 30)
+    overlap = (drawn_exact & drawn_quick).sum() / max((drawn_exact | drawn_quick).sum(), 1)
+    assert drawn_exact.sum() > 2000 and overlap > 0.9  # same shape on screen
+    assert np.abs(quick - exact).mean() < 6.0  # and nearly the same colours
+
+
+def test_sphere_images_are_reused_and_follow_the_lighting(large, qtbot):
+    view = shown(gui.StructureView, large, qtbot)
+    view.rotate(0.4, 0.25)
+    as_drawn_now(view)
+    count = len(view._sprites)
+    assert 0 < count < len(large.atoms) / 20  # one element: a handful of shades and sizes
+    view.rotate(0.01, 0.0)
+    before = as_drawn_now(view)
+    view.ambient, view.specular = 0.15, 0.95
+    view.rotate(0.0, 0.0)
+    after = as_drawn_now(view)
+    assert len(view._sprites) > count and (before != after).any()
+
+
+def test_quick_drawing_of_massless_sites_cut_bonds_and_hidden_atoms(qtbot, monkeypatch):
+    """The branches a plain lattice does not reach."""
+    monkeypatch.setattr(gui, "GUI_MOVING_ATOMS", 5)
+    for options in ({}, {"orthographic": True, "style_name": "licorice", "depth_cue": False},
+                    {"style_name": "vdw"}, {"hide_water": True}):
+        view = shown(gui.StructureView, sorbates_in_a_cell(), qtbot, **options)
+        view.rotate(0.4, 0.25)
+        assert view.moving()
+        quick = as_drawn_now(view).astype(int)
+        view._settle.stop()
+        exact = as_drawn_now(view).astype(int)
+        assert np.abs(quick - exact).mean() < 6.0, options
+        assert len(np.unique(quick.reshape(-1, 3), axis=0)) > 30, options
+    water = Molecule(atoms=[Atom(0, 0, 0, "O"), Atom(0.96, 0, 0, "H"), Atom(-0.24, 0.93, 0, "H")])
+    water.detect_bonds()
+    view = shown(gui.StructureView, water, qtbot, hide_water=True, show_cell=False)
+    monkeypatch.setattr(gui, "GUI_MOVING_ATOMS", 1)
+    view.rotate(0.1, 0.1)
+    assert view.moving()
+    as_drawn_now(view)  # every atom hidden: nothing to draw, nothing fails
+
+
+def test_playing_a_large_trajectory_draws_quickly_then_exactly(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "GUI_MOVING_ATOMS", 20)
+    lines = []
+    for shift in (0.0, 0.2, 0.4):
+        lines.append("27\nframe")
+        lines += ["C %.3f %.3f %.3f" % (1.5 * i + shift, 1.5 * j, 1.5 * k)
+                  for i in range(3) for j in range(3) for k in range(3)]
+    path = tmp_path / "film.xyz"
+    path.write_text("\n".join(lines) + "\n")
+    w = gui.MainWindow()
+    w._warn = lambda *a, **k: None
+    qtbot.addWidget(w)
+    w.show()
+    assert w.open_path(str(path))
+    w.load_task.wait()
+    QtWidgets.QApplication.processEvents()
+    assert len(w.frames) == 3
+    w.view._settle.stop()
+    w.set_frame(1)
+    assert w.view.moving() and w.view.mol is w.frames[1]
+    qtbot.waitUntil(lambda: not w.view.moving(), timeout=10000)
+    for d in w._live_windows():
+        d.close()
+
+
+def test_the_quick_picture_has_the_bonds(qtbot):
+    """One flat sheet seen face on and close up, as sticks: what is on screen is bonds."""
+    side = int(np.ceil(np.sqrt(gui.GUI_MOVING_ATOMS + 200)))
+    sheet = Molecule(atoms=[Atom(1.5 * i, 1.5 * j, 0.0, "C")
+                            for i in range(side) for j in range(side)])
+    sheet.detect_bonds()
+    view = shown(gui.StructureView, sheet, qtbot, style_name="licorice", orthographic=True)
+    view.zoom(8.0)
+    assert view.moving()
+    quick = as_drawn_now(view).astype(int)
+    view._settle.stop()
+    exact = as_drawn_now(view).astype(int)
+    background = exact[2, 2]
+    drawn_exact = (np.abs(exact - background).sum(axis=2) > 30)
+    drawn_quick = (np.abs(quick - background).sum(axis=2) > 30)
+    overlap = (drawn_exact & drawn_quick).sum() / max((drawn_exact | drawn_quick).sum(), 1)
+    assert drawn_exact.sum() > 2000 and overlap > 0.8, overlap
